@@ -1,0 +1,10 @@
+{
+  "name": "australia-visa-check-demo",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "test": "node --check src/app.js && node --test",
+    "validate": "node scripts/validate-html.mjs && node --check src/app.js && node --check src/record-utils.js"
+  }
+}
