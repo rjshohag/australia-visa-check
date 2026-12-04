@@ -1,60 +1,56 @@
-# Supabase security review and deployment notes
+# Supabase security review and manual setup
 
-**No live Supabase SQL has been run for this pull request.** This repository contains no schema dump, migration history, live catalog output, or database credentials. Existing policies/grants, actual column spelling, and deployed function ownership cannot be verified from GitHub alone.
+**No live Supabase SQL has been executed.** The repository does not contain a verified schema export, migration history, live catalog output, or database credentials. Existing grants/policies, the deployed function owner, and the actual notes column remain unknown.
 
-## Preflight review
+## Required read-only preflight
 
-1. Run [VERIFY_SECURITY.sql](VERIFY_SECURITY.sql) manually against the intended Supabase project.
-2. Save results securely; do not paste credentials, JWTs, or sensitive row data into GitHub.
-3. Confirm whether `visa_demo_records` has `note` or `notes`. The frontend in this branch expects `notes`. The old HTML selected `note` while reading/writing `notes`, but that does not prove the live schema.
-4. Inspect all policies and grants. PostgreSQL permissive policies combine with OR; a pre-existing `USING (true)` policy can continue to permit access despite a new admin-only policy. Inspect grants to PUBLIC, inherited role grants, and effective privileges too.
-5. If any policy/grant is broader than intended, stop and reconcile it in a separately reviewed migration. Do not blindly drop or overwrite existing policies.
-6. Back up and test in staging first.
+Before writing or applying any database migration:
 
-## Function owner and permissions
+1. Run `VERIFY_SECURITY.sql` manually in the intended Supabase project. It contains SELECT-only catalog queries.
+2. Save the output securely. Do not publish credentials, JWTs, personal data, or sensitive rows.
+3. Confirm the complete `public.visa_demo_records` column list, types, nullability, primary key, indexes, and constraints. In particular, establish whether the real column is `note` or `notes`.
+4. Inspect every policy on the records and admin tables. PostgreSQL permissive policies combine with OR; adding a restrictive policy does not cancel an existing permissive policy.
+5. Inspect explicit and effective table privileges, including grants to PUBLIC and inherited role access.
+6. Verify the deployed `public.is_visa_admin()` owner, definition, SECURITY DEFINER flag, volatility, function settings, search_path, ACL, and effective EXECUTE rights.
+7. Record a pre-change catalog snapshot and agree a rollback plan before any migration is proposed.
 
-The template defines `public.is_visa_admin()` as `SECURITY DEFINER`, `STABLE`, with an empty `search_path`, schema-qualified references, and no caller-supplied identity. It assigns the owner to the trusted Supabase `postgres` role, intended to read the protected `visa_admins` table. It revokes EXECUTE from PUBLIC/anon/authenticated, then grants it only to authenticated.
+Stop if any result is unclear. Do not drop or replace existing objects to make a template succeed.
 
-Validate this owner against the project's role model before applying. Confirm owner, `prosecdef`, definition, settings, and ACL with query 6; confirm effective EXECUTE with query 7. The owner must be trusted and not client-controlled. Keep the body static; no dynamic SQL or caller-controlled identifiers.
+## Admin authorization template
 
-The template uses `CREATE TABLE` and `CREATE FUNCTION` without `IF NOT EXISTS` or `OR REPLACE`. If either object exists already, the script stops instead of silently adopting or replacing an object whose ownership or behavior has not been audited.
+`SECURITY_SETUP.sql` is a manual template only. It assumes the records table already exists, creates the allow-list and function only if their names are unused, and sets admin-only policies. It does not grant anonymous SELECT. Review the function owner against the project's role model before use. The frontend admin flag is not an authorization boundary; RLS and grants must enforce every read and write.
 
-## RLS and public lookup
+## Public demonstration lookup — contract only, no migration yet
 
-The template is admin-only: no anonymous SELECT grant or policy is created. The current browser app performs a direct public table lookup, so anonymous lookup will be denied after this strict policy set is applied. This is intentional until a separately reviewed public-safe view/RPC/backend endpoint exists.
+The frontend calls `public.lookup_visa_demo_record(p_reference_number text)`. The RPC is expected to return at most one JSON object (or null) with exactly these public-safe fields:
 
-Prefer a narrowly scoped endpoint/view/RPC returning only safe sample fields. Do not add `USING (true)` to the base table unless every row and every column is safe for public exposure. RLS filters rows, not columns.
+- `reference_number`
+- `visa_category`
+- `status`
+- `notes`
+- `created_at`
 
-## Apply and test
+No SQL migration is provided because the actual schema and column spelling have not been verified. Author a separate migration only after the preflight results establish the real schema and after the migration is reviewed.
 
-- Review [SECURITY_SETUP.sql](SECURITY_SETUP.sql) only after understanding preflight output.
-- Reconcile existing policies/grants manually; do not run on top of unknown policies.
-- Confirm actual columns and resolve `note` versus `notes` before applying.
-- Apply in staging, add only a verified Auth UUID to `visa_admins`, and test anonymous, non-admin, and admin clients.
-- Verify removing an allow-list row revokes admin access and no other permissive policy restores it.
+Recommended implementation properties: exact reference lookup, strict input validation, one-row maximum, no search-all capability, no row identifiers or admin-only columns, no access to the admin allow-list, no direct anonymous table grants, no broad RLS policy, no dynamic SQL, and fully qualified objects. If SECURITY DEFINER is necessary to expose this limited result while the base table remains admin-only, use a trusted owner, an empty pinned search_path, and a narrowly scoped function body. Revoke default PUBLIC execution and grant EXECUTE only to intended roles. Validate with anon and authenticated non-admin clients in staging. Do not create the function by guessing at columns.
 
-## Rollback plan
+Until that separately reviewed RPC exists, public lookup intentionally fails closed with a clear setup message. Do not restore direct anonymous SELECT on the base table.
 
-Rollback is manual and must be adapted to the pre-deployment catalog snapshot. Do not blindly drop objects that may have existed before this change.
+## Staging verification matrix
 
-If the template was applied to a previously clean schema and these four policy names were created by it, the following reverses those new policies/grants:
+| Actor | Public RPC | Base table read | CRUD |
+| --- | --- | --- | --- |
+| Anonymous | Only one matching safe result | Denied | Denied |
+| Authenticated non-admin | Only one matching safe result | Denied | Denied |
+| Allow-listed admin | Only one matching safe result | Allowed by reviewed admin policy | Allowed by reviewed admin policies |
+| Revoked admin | Only one matching safe result | Denied after revocation | Denied after revocation |
 
-```sql
-begin;
-drop policy if exists "Visa admins can read demo records" on public.visa_demo_records;
-drop policy if exists "Visa admins can insert demo records" on public.visa_demo_records;
-drop policy if exists "Visa admins can update demo records" on public.visa_demo_records;
-drop policy if exists "Visa admins can delete demo records" on public.visa_demo_records;
-revoke select, insert, update, delete on table public.visa_demo_records from authenticated;
-revoke all on function public.is_visa_admin() from public, anon, authenticated;
-drop function if exists public.is_visa_admin();
-revoke all on table public.visa_admins from public, anon, authenticated;
-drop table if exists public.visa_admins;
-commit;
-```
+Also test invalid references, duplicate references if the schema permits them, missing rows, expired sessions, and RPC errors. The matrix is a target behavior, not a claim that live tests have passed.
 
-This does not disable RLS on `visa_demo_records`, drop the records table, restore prior grants/policies, or restore a previous function definition. Restore those only from the saved snapshot and an explicitly reviewed migration. If an object existed beforehand, do not run its DROP. Preserve allow-list membership before dropping the allow-list table.
+## Rollback
+
+Rollback must be specific to the migration actually applied and the saved pre-change catalog snapshot. Do not blindly drop policies, functions, grants, or tables that may have existed before the change. Restore only objects changed by the approved migration. Preserve admin allow-list membership and existing grants/policies before any destructive rollback.
 
 ## Data and secrets
 
-Only synthetic demonstration data belongs here. Never store real passport/visa data. Never commit service-role keys, secret API keys, database passwords, or user tokens. A publishable browser key is not a database authorization mechanism; RLS and grants are the security boundary.
+Use synthetic demonstration data only. Never store real passport or visa details. Never commit service-role keys, secret API keys, database passwords, access tokens, or other privileged credentials. A publishable browser key is not a substitute for RLS.
